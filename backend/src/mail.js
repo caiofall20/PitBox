@@ -8,7 +8,7 @@ const transport = process.env.SMTP_HOST ? nodemailer.createTransport({
 }) : null;
 export const appUrl = () => (process.env.APP_URL || (process.env.CORS_ORIGIN || 'http://localhost:5173').split(',')[0]).replace(/\/$/, '');
 export async function sendMail({ to, subject, text, html }) {
-  if (!transport) { console.log(`\n[e-mail não enviado: configure SMTP_HOST]\nPara: ${to}\nAssunto: ${subject}\n${text}\n`); return; }
+  if (!transport) { if (process.env.VERCEL || process.env.NODE_ENV === 'production') console.error('[e-mail] SMTP_HOST não configurado: o e-mail de nova senha NÃO foi enviado.'); console.log(`\n[e-mail não enviado: configure SMTP_HOST]\nPara: ${to}\nAssunto: ${subject}\n${text}\n`); return; }
   await transport.sendMail({ from: process.env.MAIL_FROM || 'PitBox <no-reply@pitbox.app>', to, subject, text, html });
 }
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));

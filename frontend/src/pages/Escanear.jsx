@@ -45,8 +45,9 @@ export default function Escanear() {
   const [step, setStep] = useState('start'), [flow, setFlow] = useState('card'), [progress, setProgress] = useState(0), [preview, setPreview] = useState(null);
   const [info, setInfo] = useState(null), [edit, setEdit] = useState(null), [kept, setKept] = useState(null), [base, setBase] = useState(null), [wikiBusy, setWikiBusy] = useState(false), [items, setItems] = useState([]);
   useEffect(() => { loadCatalog(); api.items.list().then(l => { setItems(l); setEngineItems(l); }).catch(() => {}); listen(p => p != null && setProgress(Math.round(p)), setPreview); }, []);
-  // Fora da cartela: o leitor da base (PaddleOCR) é grande; começa a baixar já, enquanto a pessoa fotografa o carrinho
-  useEffect(() => { if (flow === 'loose') { engine.ocr().catch(() => {}); engine.paddle().catch(() => {}); } }, [flow]);
+  // O PaddleOCR (lê a cartela e a base) é grande: começa a baixar ao abrir a tela, enquanto a pessoa enquadra a foto.
+  // O Tesseract fica de reserva; fora da cartela ele também é usado na base, então já vem junto.
+  useEffect(() => { engine.paddle().catch(() => {}); if (flow === 'loose') engine.ocr().catch(() => {}); }, [flow]);
 
   const toForm = (form, conf, photo, extra = {}) => nav('/cadastro', { state: { form, conf, photo, ...extra } });
   const finishCard = acc => {
@@ -58,12 +59,15 @@ export default function Escanear() {
   const readCard = async file => {
     setStep('reading'); setProgress(5);
     try {
-      await engine.ocr(); setProgress(25);
       const { img, done } = await engine.loadImg(file);
-      const rot = await engine.detectRot(img); setProgress(55);
+      // Caminho rápido: PaddleOCR lendo só as linhas grandes, guiado pelo layout da cartela
+      const fast = await engine.readCardFast(img, rot => setPreview(engine.rotCanvas(img, rot, 800).toDataURL('image/jpeg', .7))).catch(() => null);
+      if (fast && (fast.hints.model || fast.hints.toy)) { done(); setPreview(null); finishCard(engine.parseCard(fast.text, fast.hints)); return; }
+      // Reserva: Tesseract na cartela inteira
+      await engine.ocr(); setProgress(25);
+      const { rot, text: first } = await engine.detectRot(img); setProgress(55);
       setPreview(engine.rotCanvas(img, rot, 800).toDataURL('image/jpeg', .7));
-      let { data } = await engine._worker.recognize(engine.prep(engine.rotCanvas(img, rot, 1800)));
-      let text = data.text || '';
+      let text = first ?? ((await engine._worker.recognize(engine.prep(engine.rotCanvas(img, rot, 1800)))).data.text || '');
       if (!/\b[A-Z0-9]{3}[0-9OILSBZ]{2}\s*[-–—~_]\s*[A-Z0-9]{4}\b/.test(text.toUpperCase())) {
         const full = engine.rotCanvas(img, rot, 2400), bh = Math.round(full.height * .2), band = document.createElement('canvas');
         band.width = full.width * 1.5; band.height = bh * 1.5; band.getContext('2d').drawImage(full, 0, 0, full.width, bh, 0, 0, band.width, band.height);

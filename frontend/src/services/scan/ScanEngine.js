@@ -1,11 +1,36 @@
-// Motor de leitura do scan: verso da cartela (Tesseract) e base do carrinho (PaddleOCR + fallback Tesseract).
+// Motor de leitura do scan: verso da cartela (PaddleOCR guiado pelo layout + fallback Tesseract)
+// e base do carrinho (PaddleOCR + fallback Tesseract).
 // Métodos copiados do protótipo. Dependências externas carregadas sob demanda via CDN; em produção,
 // instale tesseract.js e @paddleocr/paddleocr-js pelo npm e troque os imports.
 import { norm, titleCase, dice, clamp } from '../../core/text.js';
 import { IP } from '../../core/imageProcessing.js';
 import { CATALOG, BRAND_RX, BASEW, STOP } from '../../data/catalog.js';
+import { geo, sideways, candidates, legible, layout } from './cardLayout.js';
 
 const TESS = 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js';
+const PADDLE = 'https://cdn.jsdelivr.net/npm/@paddleocr/paddleocr-js@0.4.2/+esm';
+// Mesma versão do onnxruntime-web que o paddleocr-js 0.4.2 espera
+const ORT_WASM = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.24.3/dist/';
+const MODEL_CACHE = 'pitbox-ocr-models-v1';
+// Modelos do PaddleOCR servidos pelo próprio app (public/models). O servidor oficial (na China) fica de reserva.
+const MODELS = {
+  det: ['PP-OCRv5_mobile_det', '/models/PP-OCRv5_mobile_det_onnx_infer.tar'],
+  rec: ['PP-OCRv5_mobile_rec', '/models/PP-OCRv5_mobile_rec_onnx_infer.tar'],
+};
+const MODEL_MIRROR = 'https://paddle-model-ecology.bj.bcebos.com/paddlex/official_inference_model/paddle3.0.0/';
+
+// Os modelos (~21 MB) ficam no Cache Storage: as próximas aberturas não baixam de novo.
+// O nome do arquivo já traz a versão do modelo; ao trocar de modelo, mude o nome (ou MODEL_CACHE).
+async function cachedFetch(url, init) {
+  let cache = null;
+  try { cache = await caches.open(MODEL_CACHE); const hit = await cache.match(url); if (hit) return hit; } catch { cache = null; }
+  let res = await fetch(url, init).catch(() => null);
+  // Sem o arquivo local (ex.: rewrite devolvendo o index.html), busca no servidor oficial
+  if (url.startsWith('/models/') && (!res || !res.ok || /text\/html/.test(res.headers.get('content-type') || ''))) res = await fetch(MODEL_MIRROR + url.split('/').pop(), init);
+  if (!res) throw new Error('Falha ao baixar o modelo de OCR');
+  if (cache && res.ok) cache.put(url, res.clone()).catch(() => {});
+  return res;
+}
 
 export class ScanEngine {
   /**
@@ -77,18 +102,22 @@ export class ScanEngine {
     return sc;
   }
 
+  // Descobre a rotação da foto. Devolve { rot, text }: quando a cartela já está em pé, o texto da
+  // leitura em 0° (feita na resolução final) é reaproveitado e evita mais uma passada inteira do OCR.
   async detectRot(img) {
     const w = await this.ocr();
     const res = [];
     for (const rot of [0, 1, 3, 2]) {
-      const { data } = await w.recognize(this.prep(this.rotCanvas(img, rot, 1400)));
+      const { data } = await w.recognize(this.prep(this.rotCanvas(img, rot, rot === 0 ? 1800 : 1400)));
       const sc = this.score(data);
-      res.push({ rot, sc });
-      if (rot === 0 && sc >= 30) return 0;
+      res.push({ rot, sc, text: rot === 0 ? data.text || '' : null });
+      // Leitura clara em qualquer rotação: não precisa testar as outras
+      if (sc >= 30) return { rot, text: res[res.length - 1].text };
     }
-    res.sort((x, y) => y.sc - x.sc);
-    const [top, second] = res;
-    return top.sc >= 6 && top.sc >= second.sc * 1.5 + 2 ? top.rot : 0;
+    const byRot = [...res].sort((x, y) => y.sc - x.sc);
+    const [top, second] = byRot;
+    const rot = top.sc >= 6 && top.sc >= second.sc * 1.5 + 2 ? top.rot : 0;
+    return { rot, text: res.find(r => r.rot === rot).text };
   }
 
   baseScore(text) {
@@ -146,11 +175,74 @@ export class ScanEngine {
   paddle() {
     if (this._po) return Promise.resolve(this._po);
     if (!this._pp) this._pp = (async () => {
-      const m = await import(/* @vite-ignore */ 'https://cdn.jsdelivr.net/npm/@paddleocr/paddleocr-js@0.4.2/+esm');
-      const o = await m.PaddleOCR.create({ lang: 'en', ocrVersion: 'PP-OCRv5', ortOptions: { backend: 'wasm', wasmPaths: 'https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/', numThreads: 1 } });
+      const m = await import(/* @vite-ignore */ PADDLE);
+      // numThreads 1: várias threads exigiriam isolamento de origem (COOP), o que quebra o login do Google em popup
+      const o = await m.PaddleOCR.create({ lang: 'en', ocrVersion: 'PP-OCRv5', fetch: cachedFetch,
+        textDetectionModelName: MODELS.det[0], textDetectionModelAsset: { url: MODELS.det[1] },
+        textRecognitionModelName: MODELS.rec[0], textRecognitionModelAsset: { url: MODELS.rec[1] },
+        ortOptions: { backend: 'wasm', wasmPaths: ORT_WASM, numThreads: 1 } });
       return (this._po = o);
     })().catch(e => { this._pp = null; throw e; });
     return this._pp;
+  }
+
+  // Detector e leitor do PaddleOCR chamados em separado (a API pública lê todas as caixas, inclusive o texto legal,
+  // que é o que mais custa). Depende de campos internos do paddleocr-js 0.4.2: se mudarem, readCardFast devolve null.
+  async _detect(po, canvas) {
+    const src = await po.sourceToMat(po.cv, canvas);
+    try {
+      const [r] = await po.detModel.predict(po.cv, [src.mat], { limitSideLen: 1280, limitType: 'max' });
+      return { src, boxes: ((r && r.boxes) || []).map(b => geo(b.poly)) };
+    } catch (e) { src.dispose(); throw e; }
+  }
+
+  async _recognize(po, src, boxes) {
+    const cv = po.cv;
+    const mats = boxes.map(({ q }) => {
+      const w = Math.max(1, Math.round(Math.max(Math.hypot(q[1][0] - q[0][0], q[1][1] - q[0][1]), Math.hypot(q[2][0] - q[3][0], q[2][1] - q[3][1]))));
+      const h = Math.max(1, Math.round(Math.max(Math.hypot(q[3][0] - q[0][0], q[3][1] - q[0][1]), Math.hypot(q[2][0] - q[1][0], q[2][1] - q[1][1]))));
+      const s = cv.matFromArray(4, 1, cv.CV_32FC2, q.flat()), d = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, w, 0, w, h, 0, h]);
+      const t = cv.getPerspectiveTransform(s, d), out = new cv.Mat();
+      cv.warpPerspective(src.mat, out, t, new cv.Size(w, h), cv.INTER_CUBIC, cv.BORDER_REPLICATE, new cv.Scalar());
+      s.delete(); d.delete(); t.delete();
+      return out;
+    });
+    try {
+      const r = await po.recModel.predict(cv, mats);
+      boxes.forEach((b, i) => { b.text = (r[i] && r[i].text) || ''; b.score = (r[i] && r[i].score) || 0; });
+    } finally { mats.forEach(m => m.delete()); }
+    return boxes;
+  }
+
+  /**
+   * Lê o verso da cartela pelo layout. Devolve { rot, text, hints } ou null se o PaddleOCR não estiver disponível.
+   * text: linhas lidas em ordem de leitura (para o parseCard); hints: campos achados pela posição.
+   */
+  async readCardFast(img, onRot) {
+    const po = await this.paddle().catch(() => null);
+    if (!po || !po.detModel || !po.recModel || !po.cv || typeof po.sourceToMat !== 'function') return null;
+    let rot = 0, d = await this._detect(po, this.rotCanvas(img, 0, 1600));
+    try {
+      this.setState({ progress: 40 });
+      if (sideways(d.boxes)) { d.src.dispose(); rot = 1; d = await this._detect(po, this.rotCanvas(img, 1, 1600)); }
+      if (onRot) onRot(rot);
+      let cands = candidates(d.boxes), read = [], hints = {}, flipped = false, i = 0;
+      while (i < cands.length && i < 16) {
+        const batch = cands.slice(i, i += 8);
+        await this._recognize(po, d.src, batch); read.push(...batch);
+        this.setState({ progress: Math.min(90, 50 + read.length * 4) });
+        // De cabeça para baixo: gira 180° e recomeça
+        if (!flipped && read.length >= 8 && legible(read) < 3) {
+          flipped = true; d.src.dispose(); rot = (rot + 2) % 4; d = await this._detect(po, this.rotCanvas(img, rot, 1600));
+          if (onRot) onRot(rot);
+          cands = candidates(d.boxes); read = []; i = 0; continue;
+        }
+        hints = layout(read);
+        if (hints.toy && hints.model && (hints.series || i >= 12)) break;
+      }
+      const text = read.filter(b => b.score >= 0.5).map(b => b.text).join('\n');
+      return { rot, text, hints };
+    } finally { d.src.dispose(); }
   }
 
   async wiki(q) {
@@ -165,7 +257,8 @@ export class ScanEngine {
       .map(pg => ({ title: pg.title, url: pg.fullurl || ('https://hotwheels.fandom.com/wiki/' + encodeURIComponent(pg.title.replace(/ /g, '_'))), thumb: pg.thumbnail && pg.thumbnail.source, year: ((pg.extract || '').match(/\b(19[6-9]\d|20[0-3]\d)\b/) || [])[1] || '' }));
   }
 
-  parseCard(text) {
+  // hints: campos achados pela posição na cartela (readCardFast) — têm prioridade sobre o texto corrido
+  parseCard(text, hints) {
     const U = text.toUpperCase().replace(/[‘’´`"“”]/g, "'").replace(/[—~_]/g, '-');
     const lines = U.split('\n').map(l => l.trim()).filter(Boolean);
     const f = {}, conf = {}, found = {};
@@ -194,6 +287,13 @@ export class ScanEngine {
     if (bc) found.barcode = bc;
     const sc = U.match(/\b1\s*[:\/]\s*(\d{2,3})\b/);
     if (sc) { f.scale = '1:' + sc[1]; conf.scale = 90; } else if (f.brand === 'Hot Wheels' || f.brand === 'Matchbox') { f.scale = '1:64'; conf.scale = 80; }
+    if (hints) {
+      if (hints.model) { f.model = titleCase(hints.model); conf.model = hints.modelGuess ? 75 : 92; }
+      if (hints.series) found.series = /^HW /.test(hints.series) ? 'HW ' + titleCase(hints.series.slice(3)) : titleCase(hints.series);
+      if (hints.seriesNum) found.seriesNum = hints.seriesNum;
+      // O código no formato da Mattel (ABC12-XY34) sem logo legível: quase sempre Hot Wheels
+      if (!f.brand && found.toy) { f.brand = 'Hot Wheels'; conf.brand = 60; if (!f.scale) { f.scale = '1:64'; conf.scale = 70; } }
+    }
     if (found.series) { f.series = found.series + (found.seriesNum ? ' ' + found.seriesNum : ''); conf.series = 90; }
     let hit = null;
     if (found.toy) hit = CATALOG.find(c => c.toy === found.toy) || this.state.items.find(i => i.toy === found.toy);

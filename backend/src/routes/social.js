@@ -8,16 +8,17 @@ const me = req => req.user ? req.user.id : 0;
 const PUBLIC_ONLY = req => req.user ? '' : " AND u.garage_visible AND u.follow_policy = 'publico'";
 async function access(viewer, ownerId) {
   if (Number(viewer) === Number(ownerId)) return { visible: true, follow: 'eu' };
-  const [o] = await q('SELECT garage_visible, follow_policy FROM users WHERE id=$1', [ownerId]);
+  const [o] = await q('SELECT garage_visible, follow_policy, blocked FROM users WHERE id=$1', [ownerId]);
   const [f] = await q('SELECT status FROM follows WHERE follower_id=$1 AND followed_id=$2', [viewer, ownerId]);
   const follow = f ? f.status : null;
-  const visible = !!o && o.garage_visible && (o.follow_policy === 'publico' || follow === 'seguindo');
+  // Conta bloqueada: some tudo (carros, curtidas e comentários nela)
+  const visible = !!o && !o.blocked && o.garage_visible && (o.follow_policy === 'publico' || follow === 'seguindo');
   return { visible, follow };
 }
 const COUNTS = (alias, type) => `(SELECT count(*) FROM likes l WHERE l.target='${type}' AND l.target_id=${alias}.id)::int AS likes,
   (SELECT count(*) FROM comments c WHERE c.target='${type}' AND c.target_id=${alias}.id)::int AS comments,
   EXISTS (SELECT 1 FROM likes l WHERE l.target='${type}' AND l.target_id=${alias}.id AND l.user_id=$1) AS liked`;
-const VISIBLE = "u.garage_visible AND (u.follow_policy = 'publico' OR EXISTS (SELECT 1 FROM follows f WHERE f.follower_id=$1 AND f.followed_id=u.id AND f.status='seguindo'))";
+const VISIBLE = "NOT u.blocked AND u.garage_visible AND (u.follow_policy = 'publico' OR EXISTS (SELECT 1 FROM follows f WHERE f.follower_id=$1 AND f.followed_id=u.id AND f.status='seguindo'))";
 
 r.get('/search', async (req, res) => {
   const s = '%' + String(req.query.q || '').trim() + '%';
@@ -48,13 +49,13 @@ r.get('/items/:id', async (req, res) => {
 });
 async function targetOwner(type, id) { if (type === 'garagem') return id; const [i] = await q('SELECT user_id FROM items WHERE id=$1', [id]); return i ? i.user_id : null; }
 async function canInteract(req, type, id) { if (!['item', 'garagem'].includes(type)) return false; const owner = await targetOwner(type, id); return owner != null && (await access(me(req), owner)).visible; }
-r.get('/comments/:type/:id', async (req, res) => { if (!(await canInteract(req, req.params.type, req.params.id))) return res.sendStatus(404); res.json(await q('SELECT c.id, c.text, c.created_at, c.user_id, u.name AS author, (c.user_id=$3) AS mine FROM comments c JOIN users u ON u.id=c.user_id WHERE target=$1 AND target_id=$2 ORDER BY created_at', [req.params.type, req.params.id, me(req)])); });
+r.get('/comments/:type/:id', async (req, res) => { if (!(await canInteract(req, req.params.type, req.params.id))) return res.sendStatus(404); res.json(await q('SELECT c.id, c.text, c.created_at, c.user_id, u.name AS author, (c.user_id=$3) AS mine FROM comments c JOIN users u ON u.id=c.user_id WHERE target=$1 AND target_id=$2 AND NOT u.blocked ORDER BY created_at', [req.params.type, req.params.id, me(req)])); });
 
 // Daqui para baixo só com conta: seguir, pedidos, feed, curtir e comentar
 r.use(signedIn);
 r.get('/feed', async (req, res) => res.json(await q(`SELECT i.id, i.brand, i.model, i.year, i.series, i.scale, i.photo_url, i.created_at, u.name AS owner_name, u.handle, ${COUNTS('i', 'item')}
   FROM follows f JOIN users u ON u.id=f.followed_id JOIN items i ON i.user_id=u.id
-  WHERE f.follower_id=$1 AND f.status='seguindo' AND u.garage_visible ORDER BY i.created_at DESC LIMIT 50`, [req.user.id])));
+  WHERE f.follower_id=$1 AND f.status='seguindo' AND u.garage_visible AND NOT u.blocked ORDER BY i.created_at DESC LIMIT 50`, [req.user.id])));
 r.post('/follow/:id', async (req, res) => {
   const [o] = await q('SELECT follow_policy FROM users WHERE id=$1 AND NOT blocked', [req.params.id]);
   if (!o || o.follow_policy === 'ninguem' || Number(req.params.id) === req.user.id) return res.status(403).json({ error: 'Este colecionador não aceita seguidores' });

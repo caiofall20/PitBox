@@ -8,7 +8,7 @@
       "outputDirectory": "dist",
       "rewrites": [
         {
-          "source": "/((?!assets/|icons/|sw\\.js|workbox|registerSW|manifest\\.webmanifest).*)",
+          "source": "/((?!assets/|icons/|models/|sw\\.js|workbox|registerSW|manifest\\.webmanifest).*)",
           "destination": "/index.html"
         }
       ]
